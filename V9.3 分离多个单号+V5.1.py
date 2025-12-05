@@ -1,0 +1,146 @@
+import os
+import time
+import pandas as pd
+from datetime import datetime
+import re
+
+date = '0327'
+
+def get_timestamped_filename(original_file: str, directory: str) -> str:
+    """ 生成带时间戳的 merged 文件名，如 单号明细0324-merged.0327-11h43.xlsx """
+    filename = os.path.splitext(os.path.basename(original_file))[0]
+    timestamp = datetime.now().strftime("%m%d-%Hh%M")
+    return os.path.join(directory, f"{filename}-merged.{timestamp}.xlsx")
+
+def clean_illegal_characters(df):
+    """ 清理非法字符，并打印出含有非法字符的“单号”值 """
+    illegal_chars = re.compile(r'[\x00-\x1F\x7F]')  # 非法字符的正则表达式
+    for index, row in df.iterrows():
+        for col in df.columns:
+            if isinstance(row[col], str) and illegal_chars.search(row[col]):  # 检查是否为字符串并且含有非法字符
+                order_number = row['单号'] if '单号' in df.columns else '未知单号'
+                print(f"在'{col}'遇到非法字符的值: {order_number}，准备移除")
+                df.at[index, col] = illegal_chars.sub('', row[col])  # 移除非法字符
+    return df
+
+def convert_to_xlsx(file_path: str) -> str:
+    dir_path = os.path.dirname(file_path)
+    output_path = get_timestamped_filename(file_path, dir_path)
+
+    try:
+        # 读取 Excel 文件的所有表单
+        sheets = pd.read_excel(file_path, sheet_name=None, engine="xlrd")
+
+        # 清理非法字符
+        for sheet_name, sheet_data in sheets.items():
+            sheets[sheet_name] = clean_illegal_characters(sheet_data)
+
+        # 将处理后的数据保存为 .xlsx 格式
+        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+            for sheet_name, sheet_data in sheets.items():
+                sheet_data.to_excel(writer, sheet_name=sheet_name, index=False)
+        print(f"转换完成: {output_path}")
+        return output_path
+    except Exception as e:
+        print(f"转换失败: {e}")
+        return ""
+
+
+def merge_and_filter_abnormal(file_path: str):
+    """
+    读取所有表单数据，合并后筛选出 '包号' 列包含 'Abnormal' 和 '-printerror' 的数据，
+    并将 'Abnormal' 数据中符合 A+B 规则的单号存入 "多个单号" 表单，
+    以及 '分拣原因' 为 '最大循环件' 或 '无分拣计划' 的数据移动到 "最大循环件或无分拣计划"。
+    """
+    try:
+        # start_time = time.time()
+        sheets = pd.read_excel(file_path, sheet_name=None, engine="openpyxl")
+
+        # 读取第一个非空表单作为参考格式
+        first_sheet = next((df for df in sheets.values() if not df.empty), None)
+        if first_sheet is None:
+            raise ValueError("所有表单均为空，未合并任何数据。")
+
+        header_ref = first_sheet.columns.tolist()
+        merged_data = [df for df in sheets.values() if not df.empty and df.columns.tolist() == header_ref]
+
+        if not merged_data:
+            raise ValueError("所有表单的表头均不匹配，无法合并。")
+
+        final_df = pd.concat(merged_data, ignore_index=True)
+
+        # 确保存在 "包号" 列
+        if "包号" not in final_df.columns:
+            raise ValueError("未找到‘包号’列，无法筛选数据。")
+
+        # 筛选不同类别的数据
+        abnormal_df = final_df[final_df["包号"] == "Abnormal"].copy()
+        printerror_df = final_df[final_df["包号"].astype(str).str.contains("-printerror", na=False)].copy()
+        normal_df = final_df[~final_df["包号"].isin(["Abnormal"])]
+        normal_df = normal_df[~normal_df["包号"].astype(str).str.contains("-printerror", na=False)]
+
+        # 正则模式
+        pattern_A = re.compile(r'CIFR\d{13}')  # A: CIFR + 13位数字
+        # pattern_B = re.compile(r'\d{12,}')  # B: 存在12位数字
+        pattern_B = re.compile(r'.*\S')
+
+
+        def should_delete(value):
+            """ 判断该行是否应删除 """
+            if not isinstance(value, str):
+                return False  # 非字符串不处理
+
+            matches_A = pattern_A.findall(value)  # 找到所有 A
+            if not matches_A:
+                return False  # 没有 A，直接跳过
+            
+            # 先去掉一个 A
+            value_after_removal = value.replace(matches_A[0], "", 1)
+            
+            # 再检查去掉 A 之后是否仍然存在 B
+            matches_B_after_removal = pattern_B.findall(value_after_removal)
+            return bool(matches_B_after_removal)  # 若去除 A 后仍有 B，则删除该行
+
+        # 处理 "分拣原因" 为 "最大循环件" 或 "无分拣计划" 的数据
+        if "分拣原因" in abnormal_df.columns:
+            special_reason_df = abnormal_df[abnormal_df["分拣原因"].isin(["最大循环件", "无分拣计划"])].copy()
+            abnormal_df = abnormal_df[~abnormal_df["分拣原因"].isin(["最大循环件", "无分拣计划"])].copy()
+        else:
+            special_reason_df = pd.DataFrame()  # 创建空表，防止后续写入时报错
+
+        # 处理符合 A+B 规则的 "单号" 并存入 "多个单号" 表单
+        if "单号" in abnormal_df.columns:
+            multiple_orders_df = abnormal_df[abnormal_df['单号'].astype(str).apply(should_delete)].copy()
+            abnormal_df = abnormal_df[~abnormal_df['单号'].astype(str).apply(should_delete)].copy()
+        else:
+            multiple_orders_df = pd.DataFrame()  # 创建空表，防止后续写入时报错
+
+        # 保存到 Excel 文件
+        with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
+            normal_df.to_excel(writer, sheet_name="MergedData", index=False)
+            if not printerror_df.empty:
+                printerror_df.to_excel(writer, sheet_name="PrinterError", index=False)
+            if not abnormal_df.empty:
+                abnormal_df.to_excel(writer, sheet_name="Abnormal", index=False)
+            if not special_reason_df.empty:
+                special_reason_df.to_excel(writer, sheet_name="最大循环件或无分拣计划", index=False)
+            if not multiple_orders_df.empty:
+                multiple_orders_df.to_excel(writer, sheet_name="多个单号", index=False)
+
+        # print(f"✅ 数据合并及筛选完成，已保存至: {file_path}，耗时: {time.time() - start_time:.2f}s")
+    
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+
+
+# 运行流程
+start_time = time.time()  # 记录程序开始时间
+
+file_path = f"单号明细{date}.xls"
+xlsx_path = convert_to_xlsx(file_path)
+if xlsx_path:
+    merge_and_filter_abnormal(xlsx_path)
+
+end_time = time.time()  # 记录程序结束时间
+print(f"程序运行总时长: {end_time - start_time:.2f} 秒")
+print()
